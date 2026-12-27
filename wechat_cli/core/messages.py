@@ -26,7 +26,9 @@ MSG_TYPE_FILTERS = {
     'video': (43,),
     'sticker': (47,),
     'location': (48,),
-    'link': (49,),
+    'link': (49, 5),
+    'quote': (49, 57),
+    'app': (49,),
     'file': (49, 6),
     'call': (50,),
     'system': (10000,),
@@ -88,12 +90,22 @@ def _split_msg_type(t):
     return t, 0
 
 
+def session_type_sql(conn):
+    # SessionTable stores the subtype separately on recent WeChat versions.
+    if any(c[1] == 'last_msg_sub_type' for c in conn.execute('PRAGMA table_info(SessionTable)')):
+        return 'last_msg_type | (coalesce(last_msg_sub_type, 0) << 32)'
+    return 'last_msg_type'
+
+
 def format_msg_type(t):
-    base_type, _ = _split_msg_type(t)
+    base_type, subtype = _split_msg_type(t)
+    if base_type == 49:
+        return {1: '文本', 5: '链接', 6: '文件', 57: '引用回复',
+                33: '小程序', 36: '小程序', 44: '小程序'}.get(subtype, '链接/文件')
     return {
         1: '文本', 3: '图片', 34: '语音', 42: '名片',
-        43: '视频', 47: '表情', 48: '位置', 49: '链接/文件',
-        50: '通话', 10000: '系统', 10002: '撤回',
+        43: '视频', 47: '表情', 48: '位置',
+        50: '通话', 66: '名片', 10000: '系统', 10002: '撤回',
     }.get(base_type, f'type={t}')
 
 
@@ -115,6 +127,14 @@ def decompress_content(content, ct):
 
 # ---- 内容解析 ----
 
+# 群消息里 system/app 消息的前缀形如 `56108690204@chatroom: <?xml ...>`（冒号后是空格），
+# 而普通文本用的是 `wxid_xxx:\n正文`。只在冒号后面紧跟 XML 时才剥前缀，
+# 避免把「张三: 你好」这类正常文本误当成发送者前缀。
+_GROUP_XML_PREFIX_RE = re.compile(r'^([^\s:]{2,80}):\s*(<\?xml|<msg|<sysmsg|<appmsg).*$', re.S)
+_HTML_TAG_RE = re.compile(r'<[^>]{0,4000}>')
+_XML_ENTITY_MAP = {'&lt;': '<', '&gt;': '>', '&amp;': '&', '&quot;': '"', '&apos;': "'"}
+
+
 def _parse_message_content(content, local_type, is_group):
     if content is None:
         return '', ''
@@ -124,6 +144,10 @@ def _parse_message_content(content, local_type, is_group):
     text = content
     if is_group and ':\n' in content:
         sender, text = content.split(':\n', 1)
+    elif is_group:
+        m = _GROUP_XML_PREFIX_RE.match(content.lstrip())
+        if m and ('wxid_' in m.group(1) or '@' in m.group(1) or m.group(1).isdigit()):
+            sender, text = m.group(1), m.group(2)
     return sender, text
 
 
@@ -131,6 +155,62 @@ def _collapse_text(text):
     if not text:
         return ''
     return re.sub(r'\s+', ' ', text).strip()
+
+
+def _unescape(text):
+    if not text:
+        return ''
+    for entity, char in _XML_ENTITY_MAP.items():
+        text = text.replace(entity, char)
+    return text
+
+
+def _strip_tags(text):
+    """去掉 HTML/XML 标签，保留可读文字（用于系统消息、公众号改名等）。"""
+    if not text or '<' not in text:
+        return _collapse_text(text)
+    text = re.sub(r'<!\[CDATA\[(.*?)\]\]>', r'\1', text, flags=re.S)
+    text = _HTML_TAG_RE.sub(' ', text)
+    return _collapse_text(_unescape(text))
+
+
+def _xml_leaf_text(root, *paths):
+    """按顺序找第一个非空叶子文本。"""
+    for path in paths:
+        try:
+            el = root.find(path)
+        except (SyntaxError, KeyError):
+            continue
+        if el is None:
+            continue
+        value = _strip_tags(''.join(el.itertext()))
+        if value:
+            return value
+    return ''
+
+
+def _fmt_duration(seconds):
+    seconds = _parse_int(seconds, 0)
+    if seconds <= 0:
+        return ''
+    hours, rest = divmod(seconds, 3600)
+    minutes, secs = divmod(rest, 60)
+    if hours:
+        return f'{hours}:{minutes:02d}:{secs:02d}'
+    return f'{minutes}:{secs:02d}'
+
+
+def _fmt_size(num_bytes):
+    size = _parse_int(num_bytes, 0)
+    if size <= 0:
+        return ''
+    if size >= 1024 * 1024:
+        return f'{size / (1024 * 1024):.1f}MB'
+    if size >= 10 * 1024:
+        return f'{size / 1024:.0f}KB'
+    if size >= 1024:
+        return f'{size / 1024:.1f}KB'
+    return f'{size}B'
 
 
 def _parse_xml_root(content):
@@ -162,13 +242,24 @@ def _format_app_message_text(content, local_type, is_group, chat_username, chat_
     title = _collapse_text(appmsg.findtext('title') or '')
     app_type = _parse_int((appmsg.findtext('type') or '').strip(), _parse_int(sub_type, 0))
 
+    # 微信客户端对不认识的消息类型会写入这条占位文案；直接标成"不支持"，
+    # 免得下游把它当成一条真链接收进收集箱。
+    if title.startswith('当前微信版本不支持展示该内容'):
+        return "[不支持的消息类型] 微信客户端未识别的消息（可能是新版微信新增类型）"
+
+    if app_type == 1:
+        return (appmsg.findtext('title') or appmsg.findtext('des') or '[文本]').strip()
     if app_type == 57:
         ref = appmsg.find('.//refermsg')
         ref_content = ''
         ref_display_name = ''
+        ref_type = 0
         if ref is not None:
             ref_display_name = (ref.findtext('displayname') or '').strip()
-            ref_content = _collapse_text(ref.findtext('content') or '')
+            ref_type = _parse_int((ref.findtext('type') or '').strip(), 0)
+            ref_content = _summarize_quoted_content(
+                ref.findtext('content') or '', ref_type, names, _display_name_fn
+            )
         if len(ref_content) > 160:
             ref_content = ref_content[:160] + "..."
         quote_text = title or "[引用消息]"
@@ -177,25 +268,16 @@ def _format_app_message_text(content, local_type, is_group, chat_username, chat_
             quote_text += f"\n  ↳ {prefix}{ref_content}"
         return quote_text
     if app_type == 6:
-        # Try to resolve file path
-        if resolve_media and db_dir:
-            msg_dir = os.path.join(os.path.dirname(db_dir), "msg", "file")
-            if title and os.path.isdir(msg_dir):
-                from datetime import datetime as _dt
-                dt = _dt.fromtimestamp(create_time_ts) if create_time_ts else None
-                if dt:
-                    file_dir = os.path.join(msg_dir, dt.strftime("%Y-%m"))
-                    if os.path.isdir(file_dir):
-                        target = os.path.join(file_dir, title)
-                        if os.path.isfile(target):
-                            return f"[文件] {title}\n  {target}"
-                        # Fuzzy match
-                        for f in os.listdir(file_dir):
-                            if title in f or f in title:
-                                return f"[文件] {title}\n  {os.path.join(file_dir, f)}"
+        if resolve_media and db_dir and title and os.path.basename(title) == title:
+            month = datetime.fromtimestamp(create_time_ts).strftime("%Y-%m")
+            target = os.path.join(os.path.dirname(db_dir), "msg", "file", month, title)
+            if os.path.isfile(target):
+                return f"[文件] {title}\n  {target}"
         return f"[文件] {title}" if title else "[文件]"
     if app_type == 5:
-        return f"[链接] {title}" if title else "[链接]"
+        label = f"[链接] {title}" if title else "[链接]"
+        url = (appmsg.findtext("url") or "").strip()
+        return f"{label}\n  {url}" if url.startswith(("https://", "http://")) and url != title else label
     if app_type in (33, 36, 44):
         return f"[小程序] {title}" if title else "[小程序]"
     if title:
@@ -222,117 +304,235 @@ def _format_voip_message_text(content):
     return f"[通话] {status_map.get(raw_text, raw_text)}"
 
 
-def _resolve_media_path(db_dir, content, local_type, create_time_ts, chat_username=None):
-    """尝试解析媒体文件在磁盘上的路径。
-
-    Args:
-        db_dir: 微信 db_storage 目录
-        content: 解压后的 message_content
-        local_type: 消息类型
-        create_time_ts: 消息时间戳
-        chat_username: 聊天对象 username（用于定位 attach 子目录）
-
-    Returns:
-        (path, exists) 元组，path 为 None 表示无法解析
-    """
-    base_type = local_type & 0xFFFFFFFF
-    wechat_base = os.path.dirname(db_dir)
-    msg_dir = os.path.join(wechat_base, "msg")
-    if not os.path.isdir(msg_dir):
-        return None, False
-
-    from datetime import datetime
-    dt = datetime.fromtimestamp(create_time_ts)
-    date_prefix = dt.strftime("%Y-%m")
-
-    # 文件消息 (type 49, sub 6): msg/file/YYYY-MM/filename
-    if base_type == 49 and content:
-        root = _parse_xml_root(content)
-        if root is not None:
-            appmsg = root.find('.//appmsg')
-            if appmsg is not None:
-                app_type = _parse_int((appmsg.findtext('type') or '').strip())
-                if app_type == 6:
-                    title = (appmsg.findtext('title') or '').strip()
-                    if title:
-                        file_dir = os.path.join(msg_dir, "file", date_prefix)
-                        if os.path.isdir(file_dir):
-                            # 精确匹配文件名
-                            target = os.path.join(file_dir, title)
-                            if os.path.isfile(target):
-                                return target, True
-                            # 模糊匹配（文件名可能有细微差异）
-                            for f in os.listdir(file_dir):
-                                if title in f or f in title:
-                                    return os.path.join(file_dir, f), True
-        return None, False
-
-    # 图片消息 (type 3): msg/attach/<hash>/YYYY-MM/Img/*.dat
-    # 视频/语音消息: msg/video/YYYY-MM/ 或 msg/attach/
-    if base_type in (3, 34, 43):
-        # 搜索 attach 目录下对应月份的文件
-        attach_dir = os.path.join(msg_dir, "attach")
-        if not os.path.isdir(attach_dir):
-            return None, False
-
-        # 尝试用 chat_username 的 MD5 匹配 attach 子目录
-        target_hash = None
-        if chat_username:
-            h = hashlib.md5(chat_username.encode()).hexdigest()
-            candidate = os.path.join(attach_dir, h)
-            if os.path.isdir(candidate):
-                target_hash = h
-
-        # 限定搜索范围：目标目录或所有目录
-        search_dirs = [target_hash] if target_hash else [
-            d for d in os.listdir(attach_dir)
-            if os.path.isdir(os.path.join(attach_dir, d))
-        ]
-
-        sub_dir_name = "Img" if base_type == 3 else ("Video" if base_type == 43 else "Voice")
-
-        for d in search_dirs:
-            sub = os.path.join(attach_dir, d, date_prefix, sub_dir_name)
-            if os.path.isdir(sub):
-                files = [f for f in os.listdir(sub) if not f.endswith("_h.dat")]
-                if files:
-                    # 返回目录路径（具体是哪个文件无法从 XML 精确匹配）
-                    sample = files[0]
-                    return os.path.join(sub, sample), True
-
-        # 视频：也检查 msg/video/
-        if base_type == 43:
-            video_dir = os.path.join(msg_dir, "video", date_prefix)
-            if os.path.isdir(video_dir):
-                thumbs = [f for f in os.listdir(video_dir) if f.endswith("_thumb.jpg")]
-                if thumbs:
-                    return os.path.join(video_dir, thumbs[0]), True
-
-    return None, False
+def _format_voice_message_text(content):
+    """语音消息（type 34）是 `<voicemsg voicelength="899" .../>`，同样不能吐 XML。"""
+    if not content or '<voicemsg' not in content:
+        return None
+    root = _parse_xml_root(content)
+    if root is None:
+        return "[语音]"
+    node = root if root.tag == 'voicemsg' else root.find('.//voicemsg')
+    if node is None:
+        return "[语音]"
+    ms = _parse_int(node.get('voicelength'), 0)
+    if ms > 0:
+        seconds = ms / 1000
+        duration = _fmt_duration(seconds) if seconds >= 60 else f"{max(1, round(seconds))}s"
+    else:
+        duration = ''
+    size = _fmt_size(node.get('length'))
+    parts = [p for p in (duration, size) if p]
+    return f"[语音] {' · '.join(parts)}" if parts else "[语音]"
 
 
-def _format_message_text(local_id, local_type, content, is_group, chat_username, chat_display_name, names, display_name_fn, db_dir=None, create_time_ts=0, resolve_media=False):
+def _format_video_message_text(content):
+    """视频消息（type 43）在 4.x 里是 `<videomsg .../>`，不能把 aeskey 直接吐给用户。"""
+    if not content or '<videomsg' not in content:
+        return None
+    root = _parse_xml_root(content)
+    if root is None:
+        return "[视频]"
+    node = root if root.tag == 'videomsg' else root.find('.//videomsg')
+    if node is None:
+        return "[视频]"
+    duration = _fmt_duration(node.get('playlength'))
+    size = _fmt_size(node.get('length'))
+    parts = [p for p in (duration, size) if p]
+    return f"[视频] {' · '.join(parts)}" if parts else "[视频]"
+
+
+def _format_card_message_text(content):
+    """名片 / 企业微信名片（type 42 / 66）。"""
+    if not content or '<msg' not in content:
+        return None
+    root = _parse_xml_root(content)
+    if root is None:
+        return "[名片]"
+    nickname = (root.get('nickname') or root.get('nick_name') or '').strip()
+    username = (root.get('username') or '').strip()
+    if nickname and username:
+        return f"[名片] {nickname} ({username})"
+    if nickname:
+        return f"[名片] {nickname}"
+    return f"[名片] {username}" if username else "[名片]"
+
+
+def _format_location_message_text(content):
+    """位置消息（type 48）。"""
+    if not content or '<location' not in content:
+        return None
+    root = _parse_xml_root(content)
+    if root is None:
+        return "[位置]"
+    node = root if root.tag == 'location' else root.find('.//location')
+    if node is None:
+        return "[位置]"
+    label = (node.get('label') or '').strip()
+    poi = (node.get('poiname') or '').strip()
+    title = label or poi
+    if label and poi and poi != label:
+        return f"[位置] {poi} · {label}"
+    return f"[位置] {title}" if title else "[位置]"
+
+
+_SYSMSG_PLACEHOLDER_RE = re.compile(r'\$[A-Za-z0-9_]{1,30}\$')
+
+
+def _format_sysmsg_template(block, names=None, display_name_fn=None):
+    """sysmsgtemplate：优先用 plain，否则用 template 并把 $username$ 换成昵称。"""
+    if block is None:
+        return ''
+    plain = _xml_leaf_text(block, './/plain')
+    if plain:
+        return plain
+
+    template_el = block.find('.//template')
+    template = _strip_tags(''.join(template_el.itertext())) if template_el is not None else ''
+    if not template:
+        return ''
+
+    # link_list 里 link@name 对应模板里的 $name$，memberlist 给出 username 列表
+    replacements = {}
+    for link in block.findall('.//link_list/link'):
+        key = (link.get('name') or '').strip()
+        if not key:
+            continue
+        display = ''
+        member = link.find('.//memberlist/member/username')
+        if member is not None and member.text:
+            raw = member.text.strip()
+            if display_name_fn and names is not None:
+                try:
+                    display = display_name_fn(raw, names)
+                except Exception:
+                    display = ''
+            display = display or raw
+        if display:
+            replacements[f'${key}$'] = display
+    for key, value in replacements.items():
+        template = template.replace(key, value)
+    return template
+
+
+def _format_system_message_text(content, names=None, display_name_fn=None):
+    """系统消息（type 10000）：XML 的 sysmsg 和人话文本都要能出可读结果。"""
+    if not content:
+        return "[系统]"
+    if '<sysmsg' not in content and '<msg' not in content:
+        text = _strip_tags(content)
+        return f"[系统] {text}" if text else "[系统]"
+
+    root = _parse_xml_root(content)
+    if root is None:
+        return "[系统]"
+
+    sysmsg_type = (root.get('type') or '').strip()
+    if not sysmsg_type:
+        inner = root.find('.//sysmsg')
+        if inner is not None:
+            sysmsg_type = (inner.get('type') or '').strip()
+
+    text = ''
+    if sysmsg_type == 'revokemsg':
+        text = _xml_leaf_text(root, './/revokemsg/content', './/replacemsg', './/content')
+    elif sysmsg_type == 'sysmsgtemplate':
+        text = _format_sysmsg_template(root.find('.//sysmsgtemplate'), names, display_name_fn)
+    elif sysmsg_type == 'mmchatroomtopmsg':
+        text = '群公告已更新'
+    elif sysmsg_type == 'delchatroommember':
+        text = _xml_leaf_text(root, './/delchatroommember/plain', './/plain')
+    elif sysmsg_type == 'paymsg':
+        text = _xml_leaf_text(root, './/content', './/plain')
+    else:
+        text = _xml_leaf_text(root, './/plain', './/content', './/text', './/replacemsg')
+
+    if not text:
+        text = _strip_tags(''.join(root.itertext()))
+    text = _SYSMSG_PLACEHOLDER_RE.sub('某人', text) if text else ''
+    return f"[系统] {text}" if text else "[系统]"
+
+
+_QUOTE_GROUP_PREFIX_RE = re.compile(r'^[^\s:<>]{2,80}:\s*(?=<)')
+_XML_SNIFF_RE = re.compile(r'^<\?xml|<msg\b|<img\b|<appmsg\b|<sysmsg\b|<videomsg\b')
+
+
+def _summarize_quoted_content(ref_content, ref_type, names=None, display_name_fn=None):
+    """引用消息里被引用的原文：非文本类型要折叠成标签，不能整段 XML 贴进去。"""
+    ref_type = _parse_int(ref_type, 0)
+    raw = (ref_content or '').strip()
+    if not raw:
+        return ''
+
+    # 群聊里的被引用内容可能带 `username: ` 前缀（如 `igenfang: <img aeskey=...>`）
+    prefix = _QUOTE_GROUP_PREFIX_RE.match(raw)
+    if prefix:
+        raw = raw[prefix.end():].lstrip()
+
+    if not _XML_SNIFF_RE.match(raw):
+        return _collapse_text(raw)
+
+    if ref_type == 3:
+        return '[图片]'
+    if ref_type == 34:
+        return '[语音]'
+    if ref_type == 43:
+        return _format_video_message_text(raw) or '[视频]'
+    if ref_type == 47:
+        return '[表情]'
+    if ref_type == 48:
+        return _format_location_message_text(raw) or '[位置]'
+    if ref_type in (42, 66):
+        return _format_card_message_text(raw) or '[名片]'
+    if ref_type == 49:
+        appmsg_text = _format_app_message_text(
+            raw, 49, False, '', '', names or {}, display_name_fn or (lambda u, n: u)
+        )
+        if appmsg_text:
+            return appmsg_text
+    if ref_type == 50:
+        return _format_voip_message_text(raw) or '[通话]'
+    if ref_type == 10000:
+        return _format_system_message_text(raw, names, display_name_fn)
+    return '[非文本消息]'
+
+
+def _sanitize_text(text, names=None, display_name_fn=None):
+    """兜底：任何还剩 XML/HTML 的文本都折叠掉，绝不把 aeskey 之类泄给调用方。"""
+    if not text or '<' not in text:
+        return text
+    if '<sysmsg' in text:
+        return _format_system_message_text(text, names, display_name_fn)
+    stripped = _strip_tags(text)
+    if not stripped:
+        return '[非文本内容]'
+    return stripped
+
+
+def _image_path(db_dir, chat_username, create_time_ts, packed_info):
+    """BoCodeLab 252ed5e: never substitute a random file from the month."""
+    if not chat_username or not isinstance(packed_info, bytes):
+        return None
+    digest = hashlib.md5(chat_username.encode()).hexdigest()
+    month = datetime.fromtimestamp(create_time_ts).strftime("%Y-%m")
+    folder = os.path.join(os.path.dirname(db_dir), "msg", "attach", digest, month, "Img")
+    tokens = set(re.findall(rb"(?<![0-9a-fA-F])[0-9a-fA-F]{32}(?![0-9a-fA-F])", packed_info))
+    matches = []
+    for token in tokens:
+        for suffix in (".dat", "_h.dat", "_t.dat"):
+            path = os.path.join(folder, token.decode("ascii").lower() + suffix)
+            if os.path.isfile(path):
+                matches.append(path)
+                break
+    return matches[0] if len(matches) == 1 else None
+
+
+def _format_message_text(local_id, local_type, content, is_group, chat_username, chat_display_name, names, display_name_fn, db_dir=None, create_time_ts=0, resolve_media=False, packed_info=None):
     sender, text = _parse_message_content(content, local_type, is_group)
     base_type, _ = _split_msg_type(local_type)
 
-    media_path = None
-    media_exists = False
-    if resolve_media and db_dir and content:
-        try:
-            media_path, media_exists = _resolve_media_path(
-                db_dir, content, local_type, create_time_ts, chat_username
-            )
-        except Exception:
-            pass
-
     if base_type == 3:
-        if media_path:
-            tag = f"[图片] {media_path}"
-            if not media_exists:
-                tag += " (文件不存在)"
-        else:
-            tag = f"[图片] (local_id={local_id})"
-        text = tag
+        path = _image_path(db_dir, chat_username, create_time_ts, packed_info) if resolve_media and db_dir else None
+        text = f"[图片] {path}" if path else f"[图片] (local_id={local_id})"
     elif base_type == 47:
         text = "[表情]"
     elif base_type == 50:
@@ -342,9 +542,23 @@ def _format_message_text(local_id, local_type, content, is_group, chat_username,
             text, local_type, is_group, chat_username, chat_display_name, names, display_name_fn,
             resolve_media=resolve_media, db_dir=db_dir, create_time_ts=create_time_ts
         ) or "[链接/文件]"
+    elif base_type == 43:
+        text = _format_video_message_text(text) or "[视频]"
+    elif base_type == 34:
+        text = _format_voice_message_text(text) or "[语音]"
+    elif base_type in (42, 66):
+        text = _format_card_message_text(text) or "[名片]"
+    elif base_type == 48:
+        text = _format_location_message_text(text) or "[位置]"
+    elif base_type == 10000:
+        text = _format_system_message_text(text, names, display_name_fn)
+    elif base_type == 10002:
+        text = _format_system_message_text(text, names, display_name_fn)
     elif base_type != 1:
         type_label = format_msg_type(local_type)
         text = f"[{type_label}] {text}" if text else f"[{type_label}]"
+    if base_type != 1:
+        text = _sanitize_text(text, names, display_name_fn)
     return sender, text
 
 
@@ -391,30 +605,41 @@ def _build_message_filters(start_ts=None, end_ts=None, keyword='', msg_type_filt
     if end_ts is not None:
         clauses.append('create_time <= ?')
         params.append(end_ts)
-    if keyword:
-        clauses.append('message_content LIKE ?')
-        params.append(f'%{keyword}%')
     if msg_type_filter is not None:
         base_type = msg_type_filter[0]
-        clauses.append('(local_type & 0xFFFFFFFF) = ?')
-        params.append(base_type)
+        if msg_type_filter == (1,):
+            clauses.append('((local_type & 0xFFFFFFFF) = ? OR local_type = ?)')
+            params.extend((1, (1 << 32) | 49))
+        else:
+            clauses.append('(local_type & 0xFFFFFFFF) = ?')
+            params.append(base_type)
         if len(msg_type_filter) > 1:
             clauses.append('((local_type >> 32) & 0xFFFFFFFF) = ?')
             params.append(msg_type_filter[1])
+    if keyword:
+        # Apply time/type filters first. Decode before ordering and pagination.
+        clauses.append("""CASE WHEN typeof(message_content) = 'blob'
+            THEN wechat_text(message_content, WCDB_CT_message_content)
+            ELSE message_content END LIKE ?""")
+        params.append(f'%{keyword}%')
     return clauses, params
 
 
-def _query_messages(conn, table_name, start_ts=None, end_ts=None, keyword='', limit=20, offset=0, msg_type_filter=None):
+def _query_messages(conn, table_name, start_ts=None, end_ts=None, keyword='', limit=20, offset=0, msg_type_filter=None, include_media=False):
     if not _is_safe_msg_table_name(table_name):
         raise ValueError(f'非法消息表名: {table_name}')
+    extra = ''
+    if include_media and any(col[1] == 'packed_info_data' for col in
+                             conn.execute(f'PRAGMA table_info([{table_name}])')):
+        extra = ', packed_info_data'
     clauses, params = _build_message_filters(start_ts, end_ts, keyword, msg_type_filter)
     where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ''
     sql = f"""
         SELECT local_id, local_type, create_time, real_sender_id, message_content,
-               WCDB_CT_message_content
+               WCDB_CT_message_content{extra}
         FROM [{table_name}]
         {where_sql}
-        ORDER BY create_time DESC
+        ORDER BY create_time DESC, local_id DESC
     """
     if limit is None:
         return conn.execute(sql, params).fetchall()
@@ -502,16 +727,19 @@ def _candidate_page_size(limit, offset):
 
 
 def _page_ranked_entries(entries, limit, offset):
-    ordered = sorted(entries, key=lambda item: item[0], reverse=True)
+    # 排序键必须和 SQL 的 `ORDER BY create_time DESC, local_id DESC` 完全一致。
+    # 只在 Python 侧按时间排、SQL 侧却按 local_id 截断时，边界处的并列消息
+    # 会在两页里被切错（实测跨 4 个分片的群，翻页与整页结果对不上）。
+    ordered = sorted(entries, key=lambda item: (item[0], item[1]), reverse=True)
     paged = ordered[offset:offset + limit]
-    paged.sort(key=lambda item: item[0])
+    paged.sort(key=lambda item: (item[0], item[1]))
     return paged
 
 
 # ---- 构建行 ----
 
 def _build_history_line(row, ctx, names, id_to_username, display_name_fn, resolve_media=False, db_dir=None):
-    local_id, local_type, create_time, real_sender_id, content, ct = row
+    local_id, local_type, create_time, real_sender_id, content, ct = row[:6]
     time_str = datetime.fromtimestamp(create_time).strftime('%Y-%m-%d %H:%M')
     content = decompress_content(content, ct)
     if content is None:
@@ -519,13 +747,14 @@ def _build_history_line(row, ctx, names, id_to_username, display_name_fn, resolv
     sender, text = _format_message_text(
         local_id, local_type, content, ctx['is_group'], ctx['username'], ctx['display_name'], names, display_name_fn,
         db_dir=db_dir, create_time_ts=create_time, resolve_media=resolve_media,
+        packed_info=row[6] if len(row) > 6 else None,
     )
     sender_label = _resolve_sender_label(
         real_sender_id, sender, ctx['is_group'], ctx['username'], ctx['display_name'], names, id_to_username, display_name_fn
     )
     if sender_label:
-        return create_time, f'[{time_str}] {sender_label}: {text}'
-    return create_time, f'[{time_str}] {text}'
+        return create_time, local_id, f'[{time_str}] {sender_label}: {text}'
+    return create_time, local_id, f'[{time_str}] {text}'
 
 
 def _build_search_entry(row, ctx, names, id_to_username, display_name_fn, resolve_media=False, db_dir=None):
@@ -547,7 +776,7 @@ def _build_search_entry(row, ctx, names, id_to_username, display_name_fn, resolv
     if sender_label:
         entry += f" {sender_label}:"
     entry += f" {text}"
-    return create_time, entry
+    return create_time, local_id, entry
 
 
 # ---- 聊天记录查询 ----
@@ -565,7 +794,7 @@ def collect_chat_history(ctx, names, display_name_fn, start_ts=None, end_ts=None
                 fetch_offset = 0
                 before = len(collected)
                 while len(collected) - before < candidate_limit:
-                    rows = _query_messages(conn, table_ctx['table_name'], start_ts=start_ts, end_ts=end_ts, limit=batch_size, offset=fetch_offset, msg_type_filter=msg_type_filter)
+                    rows = _query_messages(conn, table_ctx['table_name'], start_ts=start_ts, end_ts=end_ts, limit=batch_size, offset=fetch_offset, msg_type_filter=msg_type_filter, include_media=resolve_media)
                     if not rows:
                         break
                     fetch_offset += len(rows)
@@ -582,7 +811,7 @@ def collect_chat_history(ctx, names, display_name_fn, start_ts=None, end_ts=None
             failures.append(f"{table_ctx['db_path']}: {e}")
 
     paged = _page_ranked_entries(collected, limit, offset)
-    return [line for _, line in paged], failures
+    return [entry[2] for entry in paged], failures
 
 
 # ---- 搜索查询 ----
@@ -592,6 +821,16 @@ def _collect_search_entries(conn, contexts, names, keyword, display_name_fn, sta
     failures = []
     id_to_username = _load_name2id_maps(conn)
     batch_size = candidate_limit
+    undecodable = 0
+
+    def search_text(content, ct):
+        nonlocal undecodable
+        text = decompress_content(content, ct) if ct in (None, 0, 4) else None
+        if text is None:
+            undecodable += 1
+        return text
+
+    conn.create_function("wechat_text", 2, search_text, deterministic=True)
 
     for ctx in contexts:
         try:
@@ -612,6 +851,8 @@ def _collect_search_entries(conn, contexts, names, keyword, display_name_fn, sta
                     break
         except Exception as e:
             failures.append(f"{ctx['display_name']}: {e}")
+    if undecodable:
+        failures.append(f"解压失败或不支持的压缩类型：{undecodable} 次，搜索结果可能不完整")
     return collected, failures
 
 
@@ -720,12 +961,6 @@ def collect_chat_stats(ctx, names, display_name_fn, start_ts=None, end_ts=None):
         hourly: {0:N, ..., 23:N}
     }
     """
-    type_map = {
-        1: '文本', 3: '图片', 34: '语音', 42: '名片',
-        43: '视频', 47: '表情', 48: '位置', 49: '链接/文件',
-        50: '通话', 10000: '系统', 10002: '撤回',
-    }
-
     total = 0
     type_counts = {}
     sender_counts = {}
@@ -751,10 +986,10 @@ def collect_chat_stats(ctx, names, display_name_fn, start_ts=None, end_ts=None):
 
                 # 总数 + 类型分布
                 for bt, cnt in conn.execute(
-                    f"SELECT (local_type & 0xFFFFFFFF), COUNT(*) FROM [{tbl}] {where_sql} GROUP BY (local_type & 0xFFFFFFFF)",
+                    f"SELECT local_type, COUNT(*) FROM [{tbl}] {where_sql} GROUP BY local_type",
                     params
                 ).fetchall():
-                    label = type_map.get(bt, f'type={bt}')
+                    label = format_msg_type(bt)
                     type_counts[label] = type_counts.get(label, 0) + cnt
                     total += cnt
 

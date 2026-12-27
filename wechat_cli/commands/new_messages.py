@@ -9,27 +9,33 @@ from datetime import datetime
 import click
 
 from ..core.config import STATE_DIR
+from ..core.state_io import write_state
 from ..core.contacts import get_contact_names
-from ..core.messages import decompress_content, format_msg_type
+from ..core.messages import decompress_content, format_msg_type, session_type_sql
 from ..output.formatter import output
 
-STATE_FILE = os.path.join(STATE_DIR, "last_check.json")
+def _state_paths():
+    legacy = os.path.join(STATE_DIR, "last_check.json")
+    root = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+    fallback = os.path.join(root, "wechat-cli", "last_check.json")
+    # Keep using an existing fallback cursor even if permissions change later.
+    if os.path.exists(fallback) or not os.access(STATE_DIR, os.W_OK):
+        return fallback, legacy
+    return legacy, legacy
 
 
 def _load_last_state():
-    if not os.path.exists(STATE_FILE):
-        return {}
+    path, legacy = _state_paths()
     try:
-        with open(STATE_FILE, encoding="utf-8") as f:
+        with open(path if os.path.exists(path) else legacy, encoding="utf-8") as f:
             return json.load(f)
-    except (json.JSONDecodeError, OSError):
+    except (json.JSONDecodeError, FileNotFoundError):
         return {}
 
 
 def _save_last_state(state):
-    os.makedirs(STATE_DIR, exist_ok=True)
-    with open(STATE_FILE, 'w', encoding="utf-8") as f:
-        json.dump(state, f)
+    path, _ = _state_paths()
+    write_state(path, state)
 
 
 @click.command("new-messages")
@@ -44,7 +50,7 @@ def new_messages(ctx, fmt):
       wechat-cli new-messages               # 再次: 仅返回新增消息
       wechat-cli new-messages --format text  # 纯文本输出
     \b
-    状态文件: ~/.wechat-cli/last_check.json (删除此文件可重置)
+    状态文件: ~/.wechat-cli/last_check.json，不可写时使用 $XDG_STATE_HOME/wechat-cli/last_check.json（默认 ~/.local/state）
     """
     app = ctx.obj
 
@@ -55,9 +61,9 @@ def new_messages(ctx, fmt):
 
     names = get_contact_names(app.cache, app.decrypted_dir)
     with closing(sqlite3.connect(path)) as conn:
-        rows = conn.execute("""
+        rows = conn.execute(f"""
             SELECT username, unread_count, summary, last_timestamp,
-                   last_msg_type, last_msg_sender, last_sender_display_name
+                   {session_type_sql(conn)}, last_msg_sender, last_sender_display_name
             FROM SessionTable
             WHERE last_timestamp > 0
             ORDER BY last_timestamp DESC

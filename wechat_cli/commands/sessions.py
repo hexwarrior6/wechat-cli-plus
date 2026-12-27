@@ -8,7 +8,7 @@ from datetime import datetime
 import click
 
 from ..core.contacts import get_contact_names
-from ..core.messages import decompress_content, format_msg_type
+from ..core.messages import decompress_content, format_msg_type, session_type_sql
 from ..output.formatter import output
 
 
@@ -34,9 +34,9 @@ def sessions(ctx, limit, fmt):
 
     names = get_contact_names(app.cache, app.decrypted_dir)
     with closing(sqlite3.connect(path)) as conn:
-        rows = conn.execute("""
+        rows = conn.execute(f"""
             SELECT username, unread_count, summary, last_timestamp,
-                   last_msg_type, last_msg_sender, last_sender_display_name
+                   {session_type_sql(conn)}, last_msg_sender, last_sender_display_name
             FROM SessionTable
             WHERE last_timestamp > 0
             ORDER BY last_timestamp DESC
