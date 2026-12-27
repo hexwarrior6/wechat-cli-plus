@@ -4,13 +4,15 @@ import hashlib
 import os
 import re
 import sqlite3
+import time
 import xml.etree.ElementTree as ET
-from contextlib import closing
+from contextlib import ExitStack, closing
 from datetime import datetime
 
 import zstandard as zstd
 
 from .key_utils import key_path_variants
+from .search_index import search_reader, time_bounds
 
 _zstd_dctx = zstd.ZstdDecompressor()
 _XML_UNSAFE_RE = re.compile(r'<!DOCTYPE|<!ENTITY', re.IGNORECASE)
@@ -625,7 +627,7 @@ def _build_message_filters(start_ts=None, end_ts=None, keyword='', msg_type_filt
     return clauses, params
 
 
-def _query_messages(conn, table_name, start_ts=None, end_ts=None, keyword='', limit=20, offset=0, msg_type_filter=None, include_media=False):
+def _query_messages(conn, table_name, start_ts=None, end_ts=None, keyword='', limit=20, offset=0, msg_type_filter=None, include_media=False, bounds=None):
     if not _is_safe_msg_table_name(table_name):
         raise ValueError(f'非法消息表名: {table_name}')
     extra = ''
@@ -633,6 +635,14 @@ def _query_messages(conn, table_name, start_ts=None, end_ts=None, keyword='', li
                              conn.execute(f'PRAGMA table_info([{table_name}])')):
         extra = ', packed_info_data'
     clauses, params = _build_message_filters(start_ts, end_ts, keyword, msg_type_filter)
+    if bounds is not None:
+        lo, hi = bounds
+        if start_ts is not None:
+            clauses.append('sort_seq >= ?')
+            params.append(start_ts * 1000 + lo)
+        if end_ts is not None:
+            clauses.append('sort_seq <= ?')
+            params.append(end_ts * 1000 + hi)
     where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ''
     sql = f"""
         SELECT local_id, local_type, create_time, real_sender_id, message_content,
@@ -816,7 +826,7 @@ def collect_chat_history(ctx, names, display_name_fn, start_ts=None, end_ts=None
 
 # ---- 搜索查询 ----
 
-def _collect_search_entries(conn, contexts, names, keyword, display_name_fn, start_ts=None, end_ts=None, candidate_limit=20, msg_type_filter=None):
+def _collect_search_entries(conn, contexts, names, keyword, display_name_fn, start_ts=None, end_ts=None, candidate_limit=20, msg_type_filter=None, bounds=None):
     collected = []
     failures = []
     id_to_username = _load_name2id_maps(conn)
@@ -837,7 +847,11 @@ def _collect_search_entries(conn, contexts, names, keyword, display_name_fn, sta
             fetch_offset = 0
             before = len(collected)
             while len(collected) - before < candidate_limit:
-                rows = _query_messages(conn, ctx['table_name'], start_ts=start_ts, end_ts=end_ts, keyword=keyword, limit=batch_size, offset=fetch_offset, msg_type_filter=msg_type_filter)
+                rows = _query_messages(
+                    conn, ctx['table_name'], start_ts=start_ts, end_ts=end_ts, keyword=keyword,
+                    limit=batch_size, offset=fetch_offset, msg_type_filter=msg_type_filter,
+                    bounds=(bounds or {}).get(ctx['table_name']),
+                )
                 if not rows:
                     break
                 fetch_offset += len(rows)
@@ -857,47 +871,59 @@ def _collect_search_entries(conn, contexts, names, keyword, display_name_fn, sta
 
 
 def collect_chat_search(ctx, names, keyword, display_name_fn, start_ts=None, end_ts=None, candidate_limit=20, msg_type_filter=None):
-    collected = []
-    failures = []
     contexts_by_db = {}
     for table_ctx in _iter_table_contexts(ctx):
         contexts_by_db.setdefault(table_ctx['db_path'], []).append(table_ctx)
 
-    for db_path, db_contexts in contexts_by_db.items():
-        try:
-            with closing(sqlite3.connect(db_path)) as conn:
-                db_entries, db_failures = _collect_search_entries(
-                    conn, db_contexts, names, keyword, display_name_fn,
-                    start_ts=start_ts, end_ts=end_ts, candidate_limit=candidate_limit,
-                    msg_type_filter=msg_type_filter,
-                )
-                collected.extend(db_entries)
-                failures.extend(db_failures)
-        except Exception as e:
-            failures.extend(f"{tc['display_name']}: {e}" for tc in db_contexts)
+    return _search_sources(contexts_by_db, names, keyword, display_name_fn,
+                           start_ts, end_ts, candidate_limit, msg_type_filter)
+
+
+def _search_sources(sources, names, keyword, display_name_fn, start_ts, end_ts,
+                    candidate_limit, msg_type_filter):
+    collected, failures = [], []
+    with ExitStack() as stack:
+        readers = []
+        for path, contexts in sources.items():
+            try:
+                conn, snapshot = stack.enter_context(search_reader(path))
+                if contexts is None:
+                    contexts = _load_search_contexts_from_db(conn, path, names)
+                tables = [c['table_name'] for c in contexts if _is_safe_msg_table_name(c['table_name'])]
+                bounds = time_bounds(conn, path, snapshot, tables)
+                readers.append((conn, contexts, bounds))
+            except (OSError, sqlite3.Error) as exc:
+                failures.append(f"{path}: {exc}")
+
+        # All shards must finish the newer interval before we can stop. Keep
+        # the same read snapshots for the older interval, including offset pages.
+        windows = [(start_ts, end_ts)]
+        if start_ts is None:
+            cutoff = (end_ts if end_ts is not None else int(time.time())) - 7 * 86400
+            windows = [(cutoff, end_ts), (None, cutoff - 1)]
+        for lower, upper in windows:
+            for conn, contexts, bounds in readers:
+                rows, errors = _collect_search_entries(
+                    conn, contexts, names, keyword, display_name_fn, lower, upper,
+                    candidate_limit, msg_type_filter, bounds)
+                collected.extend(rows)
+                failures.extend(errors)
+            if len(collected) >= candidate_limit:
+                break
     return collected, failures
 
 
 def search_all_messages(msg_db_keys, cache, names, keyword, display_name_fn, start_ts=None, end_ts=None, candidate_limit=20, msg_type_filter=None):
-    collected = []
-    failures = []
-    for rel_key in msg_db_keys:
-        path = cache.get(rel_key)
-        if not path:
-            continue
-        try:
-            with closing(sqlite3.connect(path)) as conn:
-                contexts = _load_search_contexts_from_db(conn, path, names)
-                db_entries, db_failures = _collect_search_entries(
-                    conn, contexts, names, keyword, display_name_fn,
-                    start_ts=start_ts, end_ts=end_ts, candidate_limit=candidate_limit,
-                    msg_type_filter=msg_type_filter,
-                )
-                collected.extend(db_entries)
-                failures.extend(db_failures)
-        except Exception as e:
-            failures.append(f"{rel_key}: {e}")
-    return collected, failures
+    sources, missing = {}, []
+    for key in msg_db_keys:
+        path = cache.get(key)
+        if path:
+            sources[path] = None
+        else:
+            missing.append(f"{key}: 无法读取消息库")
+    entries, failures = _search_sources(sources, names, keyword, display_name_fn,
+                                        start_ts, end_ts, candidate_limit, msg_type_filter)
+    return entries, missing + failures
 
 
 def _load_search_contexts_from_db(conn, db_path, names):

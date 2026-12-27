@@ -3,6 +3,7 @@
 import json
 import os
 import sqlite3
+import sys
 from contextlib import closing
 from datetime import datetime
 
@@ -11,7 +12,8 @@ import click
 from ..core.config import STATE_DIR
 from ..core.state_io import write_state
 from ..core.contacts import get_contact_names
-from ..core.messages import decompress_content, format_msg_type, session_type_sql
+from ..core.messages import decompress_content, format_msg_type, session_type_sql, parse_time_value
+from ..core.message_delta import full_page
 from ..output.formatter import output
 
 def _state_paths():
@@ -40,19 +42,43 @@ def _save_last_state(state):
 
 @click.command("new-messages")
 @click.option("--format", "fmt", default="json", type=click.Choice(["json", "text"]), help="输出格式")
+@click.option("--full", is_flag=True, help="逐条读取，独立游标。首次默认从现在开始，之后按分库读取，页内按时间排序。")
+@click.option("--since", help="首次 --full 回读起点（含），例如 2026-12-27。后续调用可省略。")
+@click.option("--limit", type=click.IntRange(1, 5000), help="--full 每页最多返回的消息数（默认 200）")
 @click.pass_context
-def new_messages(ctx, fmt):
-    """获取自上次调用以来的新消息
+def new_messages(ctx, fmt, full, since, limit):
+    """默认返回有更新的会话摘要，--full 逐条读取。
 
     \b
     示例:
       wechat-cli new-messages               # 首次: 返回未读消息并记录状态
       wechat-cli new-messages               # 再次: 仅返回新增消息
       wechat-cli new-messages --format text  # 纯文本输出
-    \b
-    状态文件: ~/.wechat-cli/last_check.json，不可写时使用 $XDG_STATE_HOME/wechat-cli/last_check.json（默认 ~/.local/state）
+      wechat-cli new-messages --full --since 2026-12-27
+      wechat-cli new-messages --full        # has_more 为 true 时继续读取
+
+    --full 按账号保存到 $XDG_STATE_HOME/wechat-cli/messages-*.sqlite3，默认根目录 ~/.local/state。
+
+    摘要状态文件: ~/.wechat-cli/last_check.json，不可写时使用 $XDG_STATE_HOME/wechat-cli/last_check.json（默认 ~/.local/state）
     """
     app = ctx.obj
+
+    if full:
+        try:
+            start = parse_time_value(since, '--since')
+            with full_page(app, start, limit or 200) as page:
+                if fmt == 'json':
+                    output(page, fmt)
+                else:
+                    lines = [f"[{m['chat']}] {m['message']}" for m in page['messages']]
+                    lines.append(f"共 {page['new_count']} 条" + ("，还有下一页" if page['has_more'] else ""))
+                    output("\n".join(lines), fmt)
+                sys.stdout.flush()
+        except (ValueError, sqlite3.Error) as exc:
+            raise click.ClickException(f"逐条读取失败，游标未推进：{exc}") from exc
+        return
+    if since is not None or limit is not None:
+        raise click.UsageError('--since 和 --limit 仅用于 --full')
 
     path = app.cache.get(os.path.join("session", "session.db"))
     if not path:
