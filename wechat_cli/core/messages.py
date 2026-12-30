@@ -327,6 +327,53 @@ def _format_voice_message_text(content):
     return f"[语音] {' · '.join(parts)}" if parts else "[语音]"
 
 
+def _read_varint(data, pos):
+    value = shift = 0
+    while True:
+        byte = data[pos]
+        pos += 1
+        value |= (byte & 0x7F) << shift
+        if byte < 0x80:
+            return value, pos
+        shift += 7
+
+
+def _proto_bytes(data, field):
+    """返回 protobuf 中第一个指定编号的 length-delimited 字段，数据异常时返回 None。"""
+    pos = 0
+    try:
+        while pos < len(data):
+            key, pos = _read_varint(data, pos)
+            wire = key & 7
+            if wire == 0:
+                _, pos = _read_varint(data, pos)
+            elif wire == 2:
+                size, pos = _read_varint(data, pos)
+                if pos + size > len(data):
+                    return None
+                if key >> 3 == field:
+                    return data[pos:pos + size]
+                pos += size
+            elif wire in (1, 5):
+                pos += 8 if wire == 1 else 4
+            else:
+                return None
+    except IndexError:
+        return None
+    return None
+
+
+def _voice_transcript(packed_info):
+    """微信自带“语音转文字”的结果存在 packed_info_data 的 5.2 字段。"""
+    if not isinstance(packed_info, bytes):
+        return None
+    result = _proto_bytes(packed_info, 5)
+    raw = _proto_bytes(result, 2) if result else None
+    if not raw:
+        return None
+    return ' '.join(raw.decode('utf-8', 'replace').split()) or None
+
+
 def _format_video_message_text(content):
     """视频消息（type 43）在 4.x 里是 `<videomsg .../>`，不能把 aeskey 直接吐给用户。"""
     if not content or '<videomsg' not in content:
@@ -561,6 +608,10 @@ def _format_message_text(local_id, local_type, content, is_group, chat_username,
         text = f"[{type_label}] {text}" if text else f"[{type_label}]"
     if base_type != 1:
         text = _sanitize_text(text, names, display_name_fn)
+    if base_type == 34:
+        # 转写是纯文本，放在 XML 清理之后拼接，避免尖括号内容被当标签删掉。
+        transcript = _voice_transcript(packed_info)
+        text = f"{text} · 转写：{transcript}" if transcript else f"{text} · 未转写"
     return sender, text
 
 
@@ -598,7 +649,7 @@ def _resolve_sender_label(real_sender_id, sender_from_content, is_group, chat_us
 
 # ---- SQL 查询 ----
 
-def _build_message_filters(start_ts=None, end_ts=None, keyword='', msg_type_filter=None):
+def _build_message_filters(start_ts=None, end_ts=None, keyword='', msg_type_filter=None, voice_text=False):
     clauses = []
     params = []
     if start_ts is not None:
@@ -620,21 +671,29 @@ def _build_message_filters(start_ts=None, end_ts=None, keyword='', msg_type_filt
             params.append(msg_type_filter[1])
     if keyword:
         # Apply time/type filters first. Decode before ordering and pagination.
-        clauses.append("""CASE WHEN typeof(message_content) = 'blob'
+        match = """CASE WHEN typeof(message_content) = 'blob'
             THEN wechat_text(message_content, WCDB_CT_message_content)
-            ELSE message_content END LIKE ?""")
+            ELSE message_content END LIKE ?"""
         params.append(f'%{keyword}%')
+        if voice_text:
+            match = f"""({match} OR ((local_type & 0xFFFFFFFF) = 34
+                AND wechat_voice(packed_info_data) LIKE ?))"""
+            params.append(f'%{keyword}%')
+        clauses.append(match)
     return clauses, params
 
 
-def _query_messages(conn, table_name, start_ts=None, end_ts=None, keyword='', limit=20, offset=0, msg_type_filter=None, include_media=False, bounds=None):
+def _packed_info_column(conn, table_name):
+    columns = conn.execute(f'PRAGMA table_info([{table_name}])')
+    return 'packed_info_data' if any(col[1] == 'packed_info_data' for col in columns) else 'NULL'
+
+
+def _query_messages(conn, table_name, start_ts=None, end_ts=None, keyword='', limit=20, offset=0, msg_type_filter=None, bounds=None):
     if not _is_safe_msg_table_name(table_name):
         raise ValueError(f'非法消息表名: {table_name}')
-    extra = ''
-    if include_media and any(col[1] == 'packed_info_data' for col in
-                             conn.execute(f'PRAGMA table_info([{table_name}])')):
-        extra = ', packed_info_data'
-    clauses, params = _build_message_filters(start_ts, end_ts, keyword, msg_type_filter)
+    packed = _packed_info_column(conn, table_name)
+    clauses, params = _build_message_filters(start_ts, end_ts, keyword, msg_type_filter,
+                                             voice_text=packed != 'NULL')
     if bounds is not None:
         lo, hi = bounds
         if start_ts is not None:
@@ -646,7 +705,7 @@ def _query_messages(conn, table_name, start_ts=None, end_ts=None, keyword='', li
     where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ''
     sql = f"""
         SELECT local_id, local_type, create_time, real_sender_id, message_content,
-               WCDB_CT_message_content{extra}
+               WCDB_CT_message_content, {packed}
         FROM [{table_name}]
         {where_sql}
         ORDER BY create_time DESC, local_id DESC
@@ -768,13 +827,14 @@ def _build_history_line(row, ctx, names, id_to_username, display_name_fn, resolv
 
 
 def _build_search_entry(row, ctx, names, id_to_username, display_name_fn, resolve_media=False, db_dir=None):
-    local_id, local_type, create_time, real_sender_id, content, ct = row
+    local_id, local_type, create_time, real_sender_id, content, ct = row[:6]
     content = decompress_content(content, ct)
     if content is None:
         return None
     sender, text = _format_message_text(
         local_id, local_type, content, ctx['is_group'], ctx['username'], ctx['display_name'], names, display_name_fn,
         db_dir=db_dir, create_time_ts=create_time, resolve_media=resolve_media,
+        packed_info=row[6] if len(row) > 6 else None,
     )
     if text and len(text) > 300:
         text = text[:300] + '...'
@@ -804,7 +864,7 @@ def collect_chat_history(ctx, names, display_name_fn, start_ts=None, end_ts=None
                 fetch_offset = 0
                 before = len(collected)
                 while len(collected) - before < candidate_limit:
-                    rows = _query_messages(conn, table_ctx['table_name'], start_ts=start_ts, end_ts=end_ts, limit=batch_size, offset=fetch_offset, msg_type_filter=msg_type_filter, include_media=resolve_media)
+                    rows = _query_messages(conn, table_ctx['table_name'], start_ts=start_ts, end_ts=end_ts, limit=batch_size, offset=fetch_offset, msg_type_filter=msg_type_filter)
                     if not rows:
                         break
                     fetch_offset += len(rows)
@@ -841,6 +901,7 @@ def _collect_search_entries(conn, contexts, names, keyword, display_name_fn, sta
         return text
 
     conn.create_function("wechat_text", 2, search_text, deterministic=True)
+    conn.create_function("wechat_voice", 1, _voice_transcript, deterministic=True)
 
     for ctx in contexts:
         try:

@@ -32,12 +32,12 @@ class VoiceTest(unittest.TestCase):
             'aeskey="deadbeef" voiceurl="305f0201" /></msg>'
         )
         _, text = render(xml, 34)
-        self.assertEqual(text, '[语音] 1s · 1.2KB')
+        self.assertEqual(text, '[语音] 1s · 1.2KB · 未转写')
 
     def test_long_voice_uses_minutes(self):
         xml = '<msg><voicemsg voicelength="125000" length="200000" aeskey="deadbeef" /></msg>'
         _, text = render(xml, 34)
-        self.assertEqual(text, '[语音] 2:05 · 195KB')
+        self.assertEqual(text, '[语音] 2:05 · 195KB · 未转写')
 
     def test_voice_never_leaks_aeskey(self):
         xml = '<msg><voicemsg voicelength="3000" aeskey="deadbeef" voiceurl="abc" /></msg>'

@@ -142,3 +142,50 @@ class QueryFixture(unittest.TestCase):
         self.assertFalse((self.root / 'wechat-cli' / 'last_check.json').exists())
         self.app.db_dir = str(self.root / 'other')
         self.assertEqual(self.read(100)['new_count'], 1)
+
+
+class VoiceTranscriptTest(unittest.TestCase):
+    @staticmethod
+    def packed(text):
+        def field(number, body):
+            size, out = len(body), bytearray([number << 3 | 2])
+            while size >= 0x80:
+                out.append(size & 0x7F | 0x80)
+                size >>= 7
+            return bytes(out) + bytes([size]) + body
+        inner = b'\x08\x02' + field(2, text.encode())
+        return b'\x08\x3d\x10\x11' + field(5, inner) + b'\x58\x00'
+
+    def setUp(self):
+        QueryFixture.setUp(self)  # reuse the fixture without re-running its tests
+        for path in self.paths.values():
+            with closing(sqlite3.connect(path)) as conn, conn:
+                conn.execute(f'ALTER TABLE {self.table} ADD COLUMN packed_info_data BLOB')
+
+    def add_voice(self, stamp, server, packed):
+        with closing(sqlite3.connect(self.paths['a.db'])) as conn, conn:
+            conn.execute(f'INSERT INTO {self.table} VALUES(NULL, ?, 34, ?, ?, 1, ?, 0, ?)',
+                         (server, stamp, stamp * 1000, '<msg><voicemsg voicelength="3000"/></msg>', packed))
+
+    def test_history_search_and_delta_include_transcript(self):
+        long_text = '周末去打球 <好不好> ' + '啊' * 60
+        self.add_voice(100, 1, self.packed(long_text))
+        self.add_voice(101, 2, None)
+        self.add_voice(102, 3, b'\x2a\xff')  # truncated protobuf
+
+        ctx = {'query': 'demo', 'username': 'demo', 'display_name': 'demo', 'is_group': False,
+               'message_tables': [{'db_path': self.paths['a.db'], 'table_name': self.table}]}
+        lines, failures = messages.collect_chat_history(ctx, {}, self.app.display_name_fn)
+        self.assertFalse(failures)
+        self.assertIn('[语音] 3s · 转写：' + long_text, lines[0])
+        self.assertTrue(lines[1].endswith('[语音] 3s · 未转写'))
+        self.assertTrue(lines[2].endswith('[语音] 3s · 未转写'))
+
+        rows, errors = messages.search_all_messages(
+            self.app.msg_db_keys, self.paths, {}, '打球', self.app.display_name_fn, candidate_limit=20)
+        self.assertFalse(errors)
+        self.assertEqual(len(rows), 1)
+        self.assertIn('转写：周末去打球', rows[0][2])
+
+        with full_page(self.app, 0, 20) as page:
+            self.assertIn('转写：周末去打球', page['messages'][0]['message'])

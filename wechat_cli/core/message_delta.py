@@ -9,7 +9,7 @@ from pathlib import Path
 from .contacts import get_contact_names
 from .messages import (
     _build_history_line, _is_safe_msg_table_name, _load_name2id_maps,
-    _load_search_contexts_from_db, format_msg_type,
+    _load_search_contexts_from_db, _packed_info_column, format_msg_type,
 )
 from .search_index import search_reader, time_bounds
 
@@ -23,7 +23,7 @@ def _cursor_path(db_dir):
 def _read_table(conn, table, last, initial_max, since, bounds):
     # local_id is AUTOINCREMENT within each shard/table. A delayed insertion
     # may have an older create_time and sort_seq than the last delivered row.
-    columns = 'local_id, local_type, create_time, real_sender_id, message_content, WCDB_CT_message_content, server_id'
+    columns = 'local_id, local_type, create_time, real_sender_id, message_content, WCDB_CT_message_content, server_id, ' + _packed_info_column(conn, table)
     if last < initial_max:
         sql = f'SELECT {columns} FROM [{table}] WHERE local_id > ? AND local_id <= ? AND create_time >= ?'
         params = [last, initial_max, since]
@@ -91,7 +91,7 @@ def _collect(app, state, since, limit):
                         bounds = time_bounds(conn, path, snapshot, [
                             c['table_name'] for c in contexts if _is_safe_msg_table_name(c['table_name'])])
                     for row in _read_table(conn, table, last, initial_max, since, (bounds or {}).get(table)):
-                        local_id, kind, timestamp, _, _, _, server_id = row
+                        local_id, kind, timestamp, _, _, _, server_id, packed_info = row
                         if server_id and state.execute(
                             'SELECT 1 FROM delivered WHERE tbl=? AND server_id=?', (table, server_id)
                         ).fetchone():
@@ -100,7 +100,7 @@ def _collect(app, state, since, limit):
                         if len(messages) == limit:
                             more = True
                             break
-                        line = _build_history_line(row[:6], ctx, names, ids, app.display_name_fn)[2]
+                        line = _build_history_line((*row[:6], packed_info), ctx, names, ids, app.display_name_fn)[2]
                         messages.append({
                             'chat': ctx['display_name'], 'username': ctx['username'],
                             'is_group': ctx['is_group'], 'timestamp': timestamp,
